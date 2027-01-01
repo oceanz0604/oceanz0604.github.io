@@ -9,6 +9,7 @@ import {
 } from '../../shared/utils.js';
 import { loadHallOfFame, loadMonthlyLeaderboard as loadMonthlyLB } from '../../shared/leaderboard.js';
 import { ensureChartJs } from '../../shared/lazy-cdn.js';
+import { bookWithSlotCheck, findBookingConflicts } from '../../shared/booking-slots.js';
 
 // ==================== FIREBASE INIT ====================
 
@@ -204,24 +205,19 @@ function setupDateButtons() {
 
 // ==================== PC SELECTION ====================
 
+function allBookableUnits() {
+  return [...(CONSTANTS.ALL_PCS || []), ...(CONSTANTS.ALL_PS || ["PS-1", "PS-2"]), "XBOX"];
+}
+
 function fetchUnavailablePCs(start, end, callback) {
   const selectedDate = bookingDateInput?.value;
   if (!selectedDate) return callback(new Set());
 
   db.ref(FB_PATHS.BOOKINGS).once("value", snap => {
-    const bookings = snap.val() || {};
-    const unavailable = new Set();
     const startTime = new Date(`${selectedDate}T${start}:00+05:30`);
     const endTime = new Date(`${selectedDate}T${end}:00+05:30`);
-
-    Object.values(bookings).forEach(b => {
-      const bStart = new Date(b.start);
-      const bEnd = new Date(b.end);
-      if (startTime < bEnd && endTime > bStart) {
-        b.pcs.forEach(pc => unavailable.add(pc));
-      }
-    });
-    callback(unavailable);
+    const slot = { start: startTime.toISOString(), end: endTime.toISOString(), pcs: allBookableUnits() };
+    callback(new Set(findBookingConflicts(snap.val() || {}, slot)));
   });
 }
 
@@ -295,10 +291,7 @@ function showAvailableSlots() {
       grid.className = "grid grid-cols-2 gap-3";
 
       units.forEach(unit => {
-        // Treat legacy bookings of "PS" as occupying PS-1
-        const blocked = unavailable.has(unit)
-          || (unit === "PS-1" && (unavailable.has("PS") || unavailable.has("PS1")));
-        if (blocked) return;
+        if (unavailable.has(unit)) return;
 
         const btn = document.createElement("button");
         btn.type = "button";
@@ -773,8 +766,11 @@ document.getElementById("backBtn")?.addEventListener("click", () => {
   document.getElementById("step1").style.display = "block";
 });
 
-document.getElementById("bookingForm")?.addEventListener("submit", e => {
+let bookingSubmitInFlight = false;
+
+document.getElementById("bookingForm")?.addEventListener("submit", async e => {
   e.preventDefault();
+  if (bookingSubmitInFlight) return;
 
   const termsAccepted = document.getElementById("termsAccepted")?.checked;
   if (!termsAccepted) {
@@ -822,7 +818,24 @@ document.getElementById("bookingForm")?.addEventListener("submit", e => {
     price: duration * rate / 60
   };
 
-  db.ref(FB_PATHS.BOOKINGS).push(booking, () => {
+  // Someone may have booked this PC since the list loaded, so check again
+  // and claim the slot before saving.
+  const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+  bookingSubmitInFlight = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.style.opacity = "0.6";
+  }
+
+  try {
+    const result = await bookWithSlotCheck(db, FB_PATHS.BOOKINGS, booking);
+    if (!result.ok) {
+      notifyWarning(`${result.conflicts.join(", ")} was just booked for this time. Please pick another.`);
+      selectedPCSet.clear();
+      showAvailableSlots();
+      return;
+    }
+
     const resultDiv = document.getElementById("bookingResult");
     resultDiv.classList.remove("hidden");
     resultDiv.textContent = `✅ ${deviceInfo.name} booking successful!`;
@@ -843,7 +856,16 @@ document.getElementById("bookingForm")?.addEventListener("submit", e => {
 
     loadMemberBookings(member.USERNAME);
     setTimeout(() => resultDiv.classList.add("hidden"), 3000);
-  });
+  } catch (err) {
+    console.error("Booking failed:", err);
+    notifyError("Booking failed. Please check your connection and try again.");
+  } finally {
+    bookingSubmitInFlight = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.style.opacity = "";
+    }
+  }
 });
 
 // Handle tab switching for both old tab buttons and new sidebar nav

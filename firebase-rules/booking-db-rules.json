@@ -8,6 +8,11 @@
       }
     },
 
+    "booking_slots": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+
     "recharges": {
       ".read": "auth != null",
       ".write": "auth != null",
